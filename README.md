@@ -37,14 +37,19 @@ dexify/
 
 ## Installation
 
-1. **Install a supported GPU simulation backend**: either **Isaac Lab 3 (with Newton / MuJoCo-Warp)** per the [Isaac Lab documentation](https://isaac-sim.github.io/IsaacLab/) or **UniLab (`unisim` + MuJoCo-Warp)** for pure-MJCF simulation without USD/IsaacLab.
+1. **Install a supported GPU simulation backend**: either **Isaac Lab 3 (with Newton / MuJoCo-Warp)** per the [Isaac Lab documentation](https://isaac-sim.github.io/IsaacLab/) or **UniLab (`unisim` + MuJoCo-Warp)** for pure-MJCF simulation without USD/IsaacLab. For UniLab install the pinned release (unilab 1.7.0 with unisim-core 2.11 and MuJoCo-Warp 4.1; the same versions are declared as the project extra `[unilab]`) into an environment whose CUDA build of torch is from 2.9 to 2.14:
+
+```bash
+pip install "unilab[mjwarp,mujoco]==1.7.0"
+```
+
 2. **Install `dexify`** in editable mode inside your environment:
 
 ```bash
 pip install --no-deps --no-build-isolation -e .
 ```
 
-> **Note:** Core CPU/PyTorch modules and all unit tests run without Isaac Lab or UniLab installed (`torch`, `numpy`, `pyyaml`, `mujoco`, `trimesh`, and `warp-lang` for on-the-fly SDF baking). Either Isaac Lab 3 or UniLab is required for GPU physics rollouts in `scripts/train.py` and `scripts/eval.py`.
+> **Note:** Core CPU/PyTorch modules and all unit tests run without Isaac Lab or UniLab installed (`torch`, `numpy`, `pyyaml`, `mujoco`, `trimesh`, `scipy`, and `warp-lang` for on-the-fly SDF baking). Either Isaac Lab 3 or UniLab is required for GPU physics rollouts in `scripts/train.py` and `scripts/eval.py`.
 
 ## Data & Asset Directory Layout
 
@@ -66,6 +71,13 @@ $DEXIFY_DATA_DIR/
             └── mjcf/
                 ├── object.xml      # Rigid-body inertial & collision XML
                 └── meshes/         # Convex decomposition parts
+```
+
+The Hugging Face release stores, per clip, the policy rollout and the human reference it tracked; the
+`motion.pt` files above are built from them:
+
+```bash
+python tools/convert_hf_rollouts.py --hf-root /path/to/sanbens/Dexify --out $DEXIFY_DATA_DIR
 ```
 
 Object signed-distance grids (`.sdf_cache/` / `.sdf_pack/`) and FPS surface keypoints (`.kp_cache/`) are computed and cached automatically on first load.
@@ -93,6 +105,66 @@ python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --resume aut
 # Warm-start finetuning from an existing checkpoint (fresh iteration=0 & optimizers)
 python scripts/train.py --config configs/train/dexify_v1_xhand.yaml --init_ckpt /path/to/ckpt.pt
 ```
+
+### Fast training path
+
+Two switches, on by default, remove the host from the training loop:
+
+- `algo.fast_step` — the collector of the UniLab backend (`--backend unilab`) runs as one fixed-shape pass
+  over all environments: the outcome of every world, the reset of the ended ones and the buffer write,
+  with no host read per step. Ended worlds restart through the simulator's `set_state_tensor_mask`
+  instead of a packed reset (no mass restaging, no `forward` replay, no host mirror refresh), drawing
+  their start frame from per-object tables instead of dense masks. The step is two CUDA graphs around
+  the physics step, which the simulator keeps on its own graphs (`dexify/sim/fast_step.py`).
+- `algo.cuda_graphs` — the world-model epoch, the policy gradient and the critic fit each record into
+  a CUDA graph after a few eager iterations, with fused capturable Adam reading a device-resident
+  learning rate; the log lines read the values of the latest iteration from the device once per period,
+  as the eager path reports them, and the only host read of an iteration is the gradient norm that
+  decides the policy step (`dexify/core/cuda_graphs.py`).
+  This path runs `torch.compile` in default mode.
+
+Smaller pieces are shared by both paths: the wrist limiter solves its 3x3 systems by Cramer's rule
+instead of `torch.linalg.solve` (no cuSOLVER call, no error check on the host), the cumprod backward
+of the imagination rollout no longer synchronizes, the running normalizers never read their count on
+the host, and the reset-frame sampler is rejection-free. Set either switch to `false` for the previous
+eager path; checkpoints are interchangeable, and a capture that fails keeps running eagerly with a
+warning.
+
+`torch.compile` is back on the default configuration (`algo.compile: true`), which is what makes
+these paths GPU-bound: with the Triton 3.8 of torch 2.14 its LLVM backend used to abort the process on
+some fused pointwise kernel of the hand kinematics whenever it contracted multiply-adds (`Cannot
+BITCAST between types of different sizes`), so the trainer has inductor generate its Triton kernels
+without the contraction (`dexify/core/compile.py`); each operation then rounds on its own, as the
+eager ops do.
+
+On that path the iteration is GPU-bound, so the remaining gains came from GPU work that repeated:
+
+- the object encoder of the world model embeds every object slot once per batch; with a lazy SDF
+  table larger than the object set (`lazy_sdf_objects: 4000` for the 1,280 objects of Dexify) it used
+  to embed the padded rows of that table too, three quarters of them one slot again;
+- the critic inputs of an imagination rollout and of the real windows are extracted in one batch
+  each instead of one call per step: the same features in far fewer launches;
+- the reset-frame sampler gathers the softmax weight of every bin from where it sits in its table
+  instead of scattering the padded table, whose padding all landed on one address.
+
+### Device memory
+
+The paper recipe (4 096 environments) holds about 46 GiB on one card with the UniLab backend, in three
+parts:
+
+- **Simulator scratch, 11.5 GiB.** For every convex geom pair a physics step may check, MuJoCo-Warp keeps
+  a row of GJK/EPA and multi-CCD scratch; the convex parts of the Dexify objects have polygons with up to
+  354 vertices, which makes a row 42 KB. unisim sizes it like the contact capacity, 200 pairs per world
+  (33 GiB here, kept for good once the step is recorded into its CUDA graph), while the busiest step has
+  about 25 pairs per world. `sim.nccdmax` sets the budget (64 per world; `0` keeps unisim's). A step
+  with more pairs drops the extra ones, and the next log line warns (`MuJoCo-Warp overflow`).
+- **The policy update's CUDA graph pool, 17 GiB:** the saved activations of the 24-step imagined rollout
+  at `algo.pi_batch_size` 4096; it scales with that batch size and with `algo.horizon`. With
+  `models.policy.mlp_ckpt` the backward recomputes the policy's MLPs instead of keeping their activations
+  for every step: 5 GiB less, 5 % more time per iteration.
+- **Resident data, 11.5 GiB:** the SDF grids of the resident objects (3.5 GiB for the 1 280 Dexify
+  objects, which is also the most the lazy table ever grows to), the replay buffer (4.3 GiB at
+  `algo.buffer_steps` 1000), the batched critic inputs (1 GiB) and the reset tables (0.9 GiB).
 
 ## Evaluation
 

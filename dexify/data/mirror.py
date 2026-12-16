@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 import torch
 
+from ..core.constants import const
 from ..robots.spec import HandSpec
 
 MIRROR_SIGN = (1.0, -1.0, 1.0)
@@ -20,7 +21,7 @@ def mirror_q_sign(hand: HandSpec, device: str | torch.device) -> torch.Tensor:
 
 
 def mirror_pos(x: torch.Tensor) -> torch.Tensor:
-    return x * x.new_tensor(MIRROR_SIGN)
+    return x * const(MIRROR_SIGN, x)
 
 
 def mirror_angvel(w: torch.Tensor) -> torch.Tensor:
@@ -28,7 +29,7 @@ def mirror_angvel(w: torch.Tensor) -> torch.Tensor:
 
 
 def mirror_rot(R: torch.Tensor) -> torch.Tensor:
-    s = R.new_tensor(MIRROR_SIGN)
+    s = const(MIRROR_SIGN, R)
     return R * s.unsqueeze(-1) * s.unsqueeze(-2)
 
 

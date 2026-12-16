@@ -303,12 +303,18 @@ class MotionDataset:
         return len(slots_u), int(self._sdf_chunk[slots_u].sum())
 
     def resize_lazy_sdf(self, objects: int, voxels: int) -> None:
+        """Move the resident SDF grids to a new buffer (``sdf_gen`` counts the moves: whatever recorded
+        the address of ``obj_sdf_flat`` in a CUDA graph has to record again). ``voxels`` is a capacity
+        with headroom for objects that become resident later; it never has to exceed every object."""
         S = len(self.obj_dirs)
+        self.sdf_gen = getattr(self, "sdf_gen", 0) + 1
         if hasattr(self, "obj_sdf_flat"):
             del self.obj_sdf_flat
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-        self.obj_sdf_flat = torch.zeros(4, int(voxels), dtype=torch.float16, device=self.device)
+        # The headroom is for objects that become resident later; beyond every object it is waste.
+        voxels = min(int(voxels), int(self._sdf_chunk.sum()))
+        self.obj_sdf_flat = torch.zeros(4, voxels, dtype=torch.float16, device=self.device)
         self.obj_rows = torch.full((int(objects),), S, dtype=torch.long, device=self.device)
         if len(self._resident_slots):
             self.set_sdf_resident(self._resident_slots)

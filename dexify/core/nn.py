@@ -51,8 +51,6 @@ class RunningNorm(nn.Module):
     @torch.no_grad()
     def update(self, x: torch.Tensor, w: torch.Tensor | None = None) -> None:
         x = x.reshape(-1, x.shape[-1]).float()
-        if self.count >= self.max_count:
-            return
         n = x.shape[0]
         if w is None:
             m, v = x.mean(0), x.var(0, unbiased=False)
@@ -72,9 +70,12 @@ class RunningNorm(nn.Module):
             n = int(st[-1].item())
         tot = self.count + nd
         delta = m - self.mean
-        self.mean.add_(delta * nd / tot)
-        self.var.copy_((self.var * self.count + v * nd + delta**2 * self.count * nd / tot) / tot)
-        self.count.copy_(self.count + n)
+        # Once the count saturates the statistics freeze; the test stays on the device so that an update
+        # never reads the count on the host (a CUDA graph cannot, and a read drains the stream).
+        live = self.count < self.max_count
+        self.mean.copy_(torch.where(live, self.mean + delta * nd / tot, self.mean))
+        self.var.copy_(torch.where(live, (self.var * self.count + v * nd + delta**2 * self.count * nd / tot) / tot, self.var))
+        self.count.copy_(torch.where(live, self.count + n, self.count))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return (x - self.mean) / torch.sqrt(self.var + self.eps**2)

@@ -104,6 +104,10 @@ class SimConfig:
     solver_iterations: int = 100
     ls_iterations: int = 50
     njmax: int = 800
+    # Convex geom pairs per world that MuJoCo-Warp's GJK/EPA and multi-CCD scratch holds for one physics
+    # step (UniLab backend). unisim sizes it like the contact capacity, 200 per world, which reserves
+    # 33 GiB at 4096 worlds for these objects; the busiest step has about 25.
+    nccdmax: int = 64
     solref: tuple[float, float] | None = None  # optional MuJoCo (timeconst, dampratio) override
     disk_static: bool = True
     wrist: WristConfig = field(default_factory=WristConfig)
@@ -132,6 +136,9 @@ class PolicyConfig:
     type: str = "pnet"
     share_hands: bool = True
     pnet_ckpt: bool = True
+    # The same for the goal encoder and the decoders: the policy update's CUDA graph pool shrinks by about
+    # 5 GiB at 4 096 environments, for about 5 % more time per iteration (the backward recomputes them).
+    mlp_ckpt: bool = False
     enc_hidden: tuple[int, ...] = (2048, 1024, 512, 256)
     dec_hidden: tuple[int, ...] = (2048, 1024, 512, 256)
     z_dim: int = 32
@@ -238,7 +245,13 @@ class AlgoConfig:
     amp: str = "bf16"  # "bf16" | "fp32"
     compile: bool = True
     wm_compile_mode: str = "reduce-overhead"
+    # torch.compile mode of the imagination step (the policy gradient through the world model)
     imag_compile_mode: str = "default"
+    # Fixed-shape collect step on backends that support it (masked reset, no host read per step).
+    fast_step: bool = True
+    # Explicit CUDA graphs for the collect step and the WM / policy / critic updates: torch.compile in
+    # default mode, fused capturable Adam with a device learning rate, no host read per iteration.
+    cuda_graphs: bool = True
     ckpt_every: int = 2000
     log_every: int = 50
     seed: int = 0

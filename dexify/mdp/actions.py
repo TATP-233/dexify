@@ -13,6 +13,33 @@ def _soft_norm(x: torch.Tensor) -> torch.Tensor:
     return (x.pow(2).sum(-1, keepdim=True) + _LIM_EPS**2).sqrt()
 
 
+def _cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return torch.stack(
+        (
+            a[..., 1] * b[..., 2] - a[..., 2] * b[..., 1],
+            a[..., 2] * b[..., 0] - a[..., 0] * b[..., 2],
+            a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0],
+        ),
+        -1,
+    )
+
+
+def _solve3(A: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """x with A @ x = b for batched 3x3 systems, by Cramer's rule in float64.
+
+    The result of ``torch.linalg.solve`` as plain tensor algebra: no cuSOLVER call and no error check on
+    the host, so it fuses under ``torch.compile`` and records into a CUDA graph. The few float64
+    operations keep the solution at full float32 accuracy even where the regularized ``J^T J`` of the
+    wrist limiter is ill-conditioned (a wrist rotation near +-90 degrees).
+    """
+    a0, a1, a2 = A.double().unbind(-1)  # columns
+    b = b.double()
+    c = _cross(a1, a2)
+    det = (a0 * c).sum(-1, keepdim=True)
+    x = torch.stack(((b * c).sum(-1), (a0 * _cross(b, a2)).sum(-1), (a0 * _cross(a1, b)).sum(-1)), -1) / det
+    return x.to(A.dtype)
+
+
 def wrist_rot_axes(rz: torch.Tensor, rx: torch.Tensor) -> torch.Tensor:
     """(..., 3, 3) columns = world/base axes of forearm rot_z, rot_x, rot_y at angles (rz, rx)."""
     cz, sz, cx, sx = rz.cos(), rz.sin(), rx.cos(), rx.sin()
@@ -109,6 +136,6 @@ class ActionProcessor:
         Jt = J1.transpose(-1, -2)
         A = Jt @ J1 + 1e-4 * torch.eye(3, device=J1.device, dtype=J1.dtype)
         for _ in range(3):
-            er = er + torch.linalg.solve(A, _mv(Jt, w - _mv(J1, er)))
+            er = er + _solve3(A, _mv(Jt, w - _mv(J1, er)))
         aw = ((t1 + torch.cat((vt, er), -1) - q0) / s).clamp(-1.0, 1.0)
         return torch.cat((aw, a[..., 6:]), -1)
