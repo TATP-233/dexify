@@ -127,7 +127,10 @@ class ContactWorldModel(nn.Module):
         if not self.use_geo:
             return None
         aug = torch.is_grad_enabled() and self.obj_enc.head[-2].weight.requires_grad
-        rows = self.motion.obj_rows if getattr(self.motion, "sdf_lazy", 0) else None
+        # The resident subset is only worth gathering where the lazy table has fewer rows than there are
+        # objects: a larger one pads with one slot, encoded again for every padded row.
+        m = self.motion
+        rows = m.obj_rows if getattr(m, "sdf_lazy", 0) and m.obj_rows.numel() < self.obj_enc.pts.shape[0] else None
         return self.obj_enc(augment=aug, rows=rows)
 
     def net_input(self, S, a, f, xi, kc=None, sg=None, obj_table: torch.Tensor | None = None) -> torch.Tensor:

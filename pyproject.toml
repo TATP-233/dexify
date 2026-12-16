@@ -15,11 +15,15 @@ dependencies = [
     "pyyaml>=6.0",
     "mujoco>=3.0",
     "trimesh>=4.0",
+    "scipy>=1.10",
 ]
 
 [project.optional-dependencies]
 sdf = ["warp-lang>=1.5"]
 dev = ["pytest>=8.0", "ruff>=0.6"]
+# The simulator of `--backend unilab` (UniLab + MuJoCo-Warp). Pinned: the fast training path
+# (`algo.fast_step`, `algo.cuda_graphs`) reads a few internals of this release.
+unilab = ["unilab[mjwarp,mujoco]==1.7.0"]
 
 [tool.setuptools.packages.find]
 where = ["."]

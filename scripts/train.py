@@ -9,6 +9,7 @@ import torch
 
 from dexify.algo import DynaBPTTTrainer
 from dexify.config import load_config
+from dexify.core.compile import configure_inductor
 from dexify.core.kinematics import HandKinematics
 from dexify.data.motion import MotionDataset
 from dexify.data.sampling import EnvSampler
@@ -16,7 +17,7 @@ from dexify.mdp.features import normalize_xi, xi_dim
 from dexify.mdp.obs import DexMDP
 from dexify.models import ContactWorldModel, PointNetPolicy, PrivilegedCritic
 from dexify.robots import load_hand_spec
-from dexify.sim import get_sim_backend, step_outcome
+from dexify.sim import get_sim_backend
 
 
 def main() -> None:
@@ -49,9 +50,7 @@ def main() -> None:
     torch.backends.cuda.matmul.allow_tf32 = True
     if cfg.algo.compile:
         try:
-            import torch._inductor.config as _ind_cfg
-
-            _ind_cfg.decompose_mem_bound_mm = True
+            configure_inductor()
         except Exception:
             pass
     amp_dtype = torch.bfloat16 if cfg.algo.amp == "bf16" else None
@@ -107,6 +106,7 @@ def main() -> None:
         dec_hidden=cfg.models.policy.dec_hidden,
         share_hands=cfg.models.policy.share_hands,
         pnet_ckpt=cfg.models.policy.pnet_ckpt,
+        mlp_ckpt=cfg.models.policy.mlp_ckpt,
         amp_dtype=amp_dtype,
     ).to(dev)
     critic = PrivilegedCritic(crit_dim, hidden=cfg.models.critic.hidden, amp_dtype=amp_dtype).to(dev)
@@ -132,8 +132,6 @@ def main() -> None:
             env_clip_type=env_clip_type,
         )
         try:
-            if cfg.algo.compile:
-                env.outcome_fn = torch.compile(step_outcome)
             trainer = DynaBPTTTrainer(cfg, env, motion, mdp, wm, pi, critic, sampler=sampler)
             resumed = False
             if cli.resume:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from ..core.constants import const
 from ..core.kinematics import HandKinematics
 from ..core.rotations import mat_to_6d, mm3, mv3, so3_log
 from ..robots.spec import HandSpec
@@ -47,7 +48,7 @@ def normalize_xi(xi: torch.Tensor, hand: HandSpec) -> torch.Tensor:
     friction_n = (xi[..., :1] - 0.75) / 0.45
     joint_off_n = xi[..., 1 : 1 + nj] / 0.01
     com_n = xi[..., 1 + nj : 4 + nj] / 0.05
-    assist_n = xi[..., 4 + nj : 8 + nj] / xi.new_tensor(ASSIST_FULL)
+    assist_n = xi[..., 4 + nj : 8 + nj] / const(ASSIST_FULL, xi)
     return torch.cat([friction_n, joint_off_n, com_n, assist_n], dim=-1)
 
 
@@ -114,10 +115,10 @@ def disk_features(S, f, motion, kin: HandKinematics, kc: dict | None = None) -> 
 
 def scene_sdf(pts: torch.Tensor, disks: torch.Tensor) -> torch.Tensor:
     """Signed distance (m) and world outward unit gradient of points (..., K, 3) to support disks."""
-    radii = pts.new_tensor(SCENE_DISK_RADII)
+    radii = const(SCENE_DISK_RADII, pts)
     r = disks[..., 3]
     rb = radii[(radii < r.unsqueeze(-1) - 1e-6).sum(-1).clamp(max=len(SCENE_DISK_RADII) - 1)]
-    c = disks[..., :3] - pts.new_tensor((0.0, 0.0, SCENE_DISK_HEIGHT / 2))
+    c = disks[..., :3] - const((0.0, 0.0, SCENE_DISK_HEIGHT / 2), pts)
     d = pts.unsqueeze(-2) - c.unsqueeze(-3)
     rho = (d[..., 0] ** 2 + d[..., 1] ** 2 + 1e-12).sqrt()
     ex = rho - rb.unsqueeze(-2)

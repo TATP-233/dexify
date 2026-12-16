@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import math
 import os
 import re
 import tempfile
+import warnings
 import xml.etree.ElementTree as ET
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import mujoco
 import numpy as np
@@ -251,6 +253,39 @@ def _extract_hand_xml(
     return hand_root, meshes, actuators, body_names
 
 
+@contextmanager
+def _ccd_scratch_rows(nccdmax: int):
+    """Make the MuJoCo-Warp data unisim creates hold ``nccdmax`` rows of convex-pair scratch per world.
+
+    MuJoCo-Warp sizes the GJK/EPA and multi-CCD scratch of a physics step by ``naccdmax``, the number of
+    convex geom pairs over all worlds, and unisim leaves that at the contact capacity (200 per world).
+    The Dexify objects have polygons with hundreds of vertices, so a row is 42 KB: 33 GiB at 4096 worlds,
+    reserved for good once the step is recorded into its CUDA graph, for about 25 pairs per world in the
+    busiest step. unisim's factory has no argument for the budget, so it goes into ``make_data`` for the
+    duration of the backend's construction. A step with more pairs than rows drops the rest and sets the
+    CCD overflow bit, which ``raise_if_invalid`` reports.
+    """
+    if nccdmax <= 0:
+        yield
+        return
+    import mujoco_warp
+
+    make_data = mujoco_warp.make_data
+    if "nccdmax" not in inspect.signature(make_data).parameters:
+        yield
+        return
+
+    def make_data_with_budget(*args, **kwargs):
+        kwargs["nccdmax"] = nccdmax
+        return make_data(*args, **kwargs)
+
+    mujoco_warp.make_data = make_data_with_budget
+    try:
+        yield
+    finally:
+        mujoco_warp.make_data = make_data
+
+
 def _disk_body_names(n_per_radius: int) -> tuple[str, ...]:
     names = []
     for r in DISK_RADII:
@@ -392,6 +427,18 @@ def _build_unilab_scene(
 class UniLabMJWarpBackend(BaseTrackingBackend):
     """Batched HandSpec + rigid-object simulator on UniLab (`unisim` + MuJoCo-Warp 4)."""
 
+    fast_reset = True  # set_state_tensor_mask resets selected worlds from device tensors, capturable
+    # MuJoCo-Warp overflow bits whose capacity the configuration sets, with what was exceeded. A set bit
+    # means the simulator dropped the excess in that world; the iteration limits and the EPA horizon are
+    # routine and stay out of this.
+    _CAPACITY_OVERFLOW: ClassVar[dict[str, str]] = {
+        "CCD": "the number of convex geom pairs a physics step holds (sim.nccdmax, per world)",
+        "NEFC": "the number of constraint rows (sim.njmax, per world)",
+        "NJMAX_NNZ": "the constraint Jacobian (sim.njmax, per world)",
+        "BROADPHASE": "the contact capacity (200 per world)",
+        "NARROWPHASE": "the contact capacity (200 per world)",
+    }
+
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
         if not any("--device" in a.option_strings for a in parser._actions):
@@ -513,17 +560,18 @@ class UniLabMJWarpBackend(BaseTrackingBackend):
         entities["object"] = EntityCfg(root_body_name=OBJ_BODY, body_names=(OBJ_BODY,))
         scene_cfg = SceneCfg(model_file=str(scene_xml), entities=entities, default_keyframe_name="home")
 
-        self.backend = create_backend(
-            "mjwarp",
-            scene_cfg,
-            int(num_envs),
-            float(sim_cfg.sim_dt),
-            body_state_required=True,
-            base_name=first_root_body,
-            mjwarp_nconmax=200,
-            mjwarp_njmax=int(sim_cfg.njmax),
-            mjwarp_overflow_check_interval=0,
-        )
+        with _ccd_scratch_rows(int(sim_cfg.nccdmax)):
+            self.backend = create_backend(
+                "mjwarp",
+                scene_cfg,
+                int(num_envs),
+                float(sim_cfg.sim_dt),
+                body_state_required=True,
+                base_name=first_root_body,
+                mjwarp_nconmax=200,
+                mjwarp_njmax=int(sim_cfg.njmax),
+                mjwarp_overflow_check_interval=0,
+            )
         self._cpu_model = self.backend._cpu_model
         self._mjw_model = self.backend.model
 
@@ -564,6 +612,10 @@ class UniLabMJWarpBackend(BaseTrackingBackend):
             device=self.device,
         )
         self._overflow = wp.to_torch(self.backend._device_data.overflow).view(self.N)
+        from mujoco_warp._src.types import OverflowType
+
+        self._capacity_overflow = {int(getattr(OverflowType, name)): what for name, what in self._CAPACITY_OVERFLOW.items()}
+        self._capacity_overflow_reported: set[int] = set()
 
         # Configure nominal / randomized friction & DR
         self._configure_physics()
@@ -885,11 +937,86 @@ class UniLabMJWarpBackend(BaseTrackingBackend):
         self._overflow.masked_fill_(mask, False)
         self._reset_tracking_buffers(env_ids, frames, bins)
 
+    # ---- Fast step (dexify.sim.fast_step): masked reset of the ended worlds, nothing read on the host ----
+
+    def build_reset_tables(self) -> None:
+        """Support-disk poses of every motion bin: one ``_compute_disk_poses`` over all clips instead
+        of one per reset, gathered by the masked reset (one parked scratch row for padded draws)."""
+        import warp as wp
+
+        poses = self._compute_disk_poses(self.motion.bin_clip)
+        self._bin_disk_poses = torch.cat((poses, self._disk_park.view(1, 1, 7).expand(1, poses.shape[1], 7)), 0)
+        self._mocap_pos = wp.to_torch(self.backend._device_data.mocap_pos)
+        self._mocap_quat = wp.to_torch(self.backend._device_data.mocap_quat)
+        self._disk_mocap = torch.tensor(
+            [int(self._cpu_model.body_mocapid[mujoco.mj_name2id(self._cpu_model, mujoco.mjtObj.mjOBJ_BODY, n)]) for n in self._disk_body_names],
+            dtype=torch.long,
+            device=self.device,
+        )
+
+    def reset_worlds(self, done: torch.Tensor, frames: torch.Tensor, bins: torch.Tensor) -> None:
+        """Assemble the reset payload of ``frames`` for every environment and commit it behind ``done``."""
+        t = self._tab
+        qpos, qvel = self._qpos.clone(), self._qvel.clone()
+        qpos[:, self._qadr] = t["q"][frames]
+        qvel[:, self._dadr] = t["qd"][frames]
+        oqa, oda = self._obj_qadr, self._obj_dadr
+        qpos[:, oqa : oqa + 3] = t["obj_p"][frames]
+        qpos[:, oqa + 3 : oqa + 7] = t["obj_quat"][frames]
+        qvel[:, oda : oda + 3] = t["obj_v"][frames]
+        qvel[:, oda + 3 : oda + 6] = t["obj_w_body"][frames]
+        ctrl = t["q"][frames].index_select(1, self._act_joint)  # hold the reset joint positions
+        self.commit_reset(done, qpos, qvel, ctrl, self._bin_disk_poses[bins])
+
+    def commit_reset(self, mask, qpos, qvel, ctrl, disk_poses) -> None:
+        """Reset the worlds selected by ``mask`` without a host read, so a CUDA graph can replay it.
+
+        The packed transaction of ``reset`` restages the object mass of every world, recomputes the
+        derived constants, replays a full forward and mirrors the mocap poses to the host on each call.
+        None of that is needed when an episode restarts on the same object: the state write keeps the
+        other worlds, the next step reads the new disk poses, and the slow path rereads ``_disk_poses``.
+        """
+        self.backend.set_state_tensor_mask(mask, qpos, qvel, None, full_refresh=False)
+        keep = ~mask.reshape(self.N, 1, 1)
+        self._mocap_pos[:, self._disk_mocap] = torch.where(keep, self._mocap_pos[:, self._disk_mocap], disk_poses[..., :3])
+        self._mocap_quat[:, self._disk_mocap] = torch.where(keep, self._mocap_quat[:, self._disk_mocap], disk_poses[..., 3:])
+        self._disk_poses.copy_(torch.where(keep, self._disk_poses, disk_poses))
+        self._ctrl.copy_(torch.where(mask.unsqueeze(1), ctrl, self._ctrl))
+        self._overflow.masked_fill_(mask, False)
+
+    def simulate(self, ctrl: torch.Tensor) -> None:
+        """Advance one control step from ``ctrl`` (the uncaptured middle of the fast step)."""
+        res = self.backend.step_tensor(ctrl, int(self.cfg.decimation))
+        comp = res.get("completion") if isinstance(res, dict) else None
+        if comp is not None:
+            comp.wait_before_read(torch.cuda.current_stream(self.device))
+
+    def control(self) -> torch.Tensor:
+        """Actuator order of the PD targets of ``prepare_action``."""
+        return self.last_target.index_select(1, self._act_joint).contiguous()
+
+    def raise_if_invalid(self) -> None:
+        """The base check, then the capacity overflows of the simulator: contacts, constraint rows or
+        convex pairs beyond what their arrays hold are dropped, and only a bit per world records it."""
+        super().raise_if_invalid()
+        self._report_capacity_overflow()
+
+    def _report_capacity_overflow(self) -> None:
+        seen = int(torch.bitwise_and(self._overflow, sum(self._capacity_overflow)).amax().item())
+        for bit, what in self._capacity_overflow.items():
+            if seen & bit and bit not in self._capacity_overflow_reported:
+                self._capacity_overflow_reported.add(bit)
+                warnings.warn(
+                    f"MuJoCo-Warp overflow: some world exceeded {what} and the excess was dropped.", RuntimeWarning, stacklevel=3
+                )
+
     def reassign_objects(self, obj_slot: torch.Tensor, env_clip_type: torch.Tensor | None = None) -> None:
         self.env_slot = torch.as_tensor(obj_slot, dtype=torch.long, device=self.device).expand(self.N).clone()
         self._set_groups(env_clip_type)
         self.reset(torch.arange(self.N, device=self.device))
         self.refresh()
+        if getattr(self, "_fast_ready", False):
+            self._build_sampler()
 
     def refresh(self) -> None:
         return None
@@ -924,11 +1051,7 @@ class UniLabMJWarpBackend(BaseTrackingBackend):
             self.ep_step.clone(),
         )
         a_used, target, first = self._apply_action_filter(a, a_prev, a_prev2, f, ep_step)
-        ctrl = target.index_select(1, self._act_joint).contiguous()
-        res = self.backend.step_tensor(ctrl, int(self.cfg.decimation))
-        comp = res.get("completion") if isinstance(res, dict) else None
-        if comp is not None:
-            comp.wait_before_read(torch.cuda.current_stream(self.device))
+        self.simulate(target.index_select(1, self._act_joint).contiguous())
         contact = self._hand_object_contact()
         S1 = self.state()
         return self._finalize_step(S, S1, a_used, first, a_prev, a_prev2, f, xi, ep_step, contact)

@@ -22,6 +22,7 @@ from .features import (
     SHAPE_LINKS,
     action_jerk,
     assist_features,
+    const,
     disk_features,
     invariant_features,
     normalize_xi,
@@ -65,6 +66,10 @@ class SingleHandViewMDP:
         self.obs_dim = self.obs_noise.shape[0]
         self.phal_bodies = list(hand.phal_bodies)
         self.distal_bodies = list(hand.distal_bodies)
+        # index tensors for the hot path: a Python list would upload at every lookup
+        self._phal_idx = torch.tensor(self.phal_bodies, dtype=torch.long, device=dev)
+        self._distal_idx = torch.tensor(self.distal_bodies, dtype=torch.long, device=dev)
+        self._site_idx = torch.tensor([hand.palm_body] + self.distal_bodies, dtype=torch.long, device=dev)
         self.site_bodies = [hand.palm_body] + self.distal_bodies
         self.phal_points = len(self.phal_bodies) + len(self.distal_bodies)
         self.shape_dim = SHAPE2_DIM + self.phal_points * 4 + SHAPE_LINKS * PROBE_N
@@ -133,7 +138,7 @@ class SingleHandViewMDP:
             body_p, body_R, palm_p, tip_p = kc["body_p"], kc["body_R"], kc["palm"], kc["tips"]
         else:
             body_p, body_R, palm_p, tip_p = self.kin.forward(q)
-        pts = torch.cat((body_p[..., self.phal_bodies, :], 0.5 * (body_p[..., self.distal_bodies, :] + tip_p)), -2)
+        pts = torch.cat((body_p[..., self._phal_idx, :], 0.5 * (body_p[..., self._distal_idx, :] + tip_p)), -2)
         return pts, body_R, torch.cat((palm_p.unsqueeze(-2), tip_p), -2)
 
     def contact_geom(self, S, f, kc: dict | None = None, sg: torch.Tensor | None = None) -> torch.Tensor:
@@ -197,7 +202,7 @@ class SingleHandViewMDP:
             pts, body_R, sites = self._finger_points(q, kc_det)
             sgp = self.object_sdf(pts, obj_p, obj_R, f, channels=4)
             nrm = mv3((mm3(wR.transpose(-1, -2), obj_R)).unsqueeze(-3), sgp[..., 1:])
-            Rb = body_R[..., self.site_bodies, :, :]
+            Rb = body_R[..., self._site_idx, :, :]
             grid = sites.unsqueeze(-2) + mv3(Rb.unsqueeze(-3), self.probe_offs)
             probes = self.object_sdf(grid.flatten(-3, -2), obj_p, obj_R, f, channels=1).clamp(-0.03, 0.05)
         return torch.cat((x, sgp[..., 0].clamp(-0.05, 0.10), nrm.flatten(-2), probes), -1)
@@ -482,7 +487,7 @@ class DexMDP:
                     kc_v["body_p"] = mirror_pos(kc_h["body_p"])
                     kc_v["body_R"] = mirror_rot(kc_h["body_R"])
                 if sg_h is not None:
-                    sg_v = torch.cat((sg_h[..., :1], sg_h[..., 1:4] * sg_h.new_tensor((1.0, -1.0, 1.0)), sg_h[..., 4:]), -1)
+                    sg_v = torch.cat((sg_h[..., :1], sg_h[..., 1:4] * const((1.0, -1.0, 1.0), sg_h), sg_h[..., 4:]), -1)
             return self.hand_m, self._mirror_S(self._S_h(S, h)), kc_v, sg_v
         return self.hands[h], self._S_h(S, h), kc_h, sg_h
 

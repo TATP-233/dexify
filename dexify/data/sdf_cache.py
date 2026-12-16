@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
+from ..core.constants import const
 from ..core.rotations import mv3
 
 SDF_EXTENT = 0.30
@@ -273,7 +274,7 @@ def query_object_sdf(
     """Differentiable batched trilinear SDF lookup with border-clamped grid sampling."""
     local = mv3(obj_R.transpose(-1, -2).unsqueeze(-3), pts - obj_p.unsqueeze(-2))
     if mirror_obj:
-        local = local * local.new_tensor((1.0, -1.0, 1.0))
+        local = local * const((1.0, -1.0, 1.0), local)
     u = (local / SDF_EXTENT).clamp(-1.0, 1.0) + 1.0
     idx = u * (0.5 * (SDF_N - 1))
 
@@ -310,6 +311,6 @@ def query_object_sdf(
                 out = out + v * (wx * wy * wz)
     assert torch.is_tensor(out)
     if mirror_obj and channels > 1:
-        sign_v = out.new_tensor((1.0, -1.0, 1.0)).view(3, *[1] * (out.dim() - 1))
+        sign_v = const((1.0, -1.0, 1.0), out).view(3, *[1] * (out.dim() - 1))
         out = torch.cat((out[:1], out[1:4] * sign_v, out[4:]), 0)
     return out[0] if channels == 1 else out.movedim(0, -1)

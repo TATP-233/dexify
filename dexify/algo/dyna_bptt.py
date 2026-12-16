@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import math
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,8 @@ import torch.nn as nn
 
 from ..config import TrainConfig
 from ..core.buffer import ReplayBuffer
+from ..core.cuda_graphs import CapturedUpdate, bind_optimizer, cumprod_without_host_sync
+from ..core.compile import configure_inductor
 from ..core.nn import frozen_view
 from ..core.rotations import quat_to_mat
 from ..data.motion import MotionDataset
@@ -20,15 +23,16 @@ from ..data.sampling import EnvSampler
 from ..mdp.features import normalize_xi, xi_dim
 from ..mdp.obs import DexMDP
 from ..sim.base import SimBackend
+from ..sim.fast_step import GraphedStepper
 from .checkpoint import load_checkpoint, save_checkpoint
 from .ema import PolicyEMA
 
+_LOG_KEYS = ("wm_loss", "imag_ret", "v_loss", "pi_gn", "pi_skip")
 
-def _detach_kc(kc: dict[str, Any]) -> dict[str, Any]:
-    return {
-        k: ([{hk: hv.detach() for hk, hv in hd.items()} for hd in v] if k == "hands" else v.detach())
-        for k, v in kc.items()
-    }
+
+def _argsort_perm(n: int, device: torch.device) -> torch.Tensor:
+    """A uniform random permutation without ``randperm``'s host-side workspace setup."""
+    return torch.argsort(torch.rand(n, device=device), stable=False)
 
 
 class DynaBPTTTrainer:
@@ -85,11 +89,35 @@ class DynaBPTTTrainer:
         self.critic_f = frozen_view(critic)
         self.ema = PolicyEMA(pi, decay=cfg.algo.ema) if cfg.algo.ema > 0 else None
 
-        # Optimizers
+        # The CUDA-graph path (algo.cuda_graphs) replays the collect step and the three updates from
+        # fixed addresses: fused Adam reading a device-resident learning rate, no host read per iteration.
+        self.graphs = bool(cfg.algo.cuda_graphs and self.device.type == "cuda")
+        self.fast_step = bool(cfg.algo.fast_step and getattr(env, "fast_reset", False))
         lr = cfg.algo.lr
-        self.opt_wm = torch.optim.Adam(wm.parameters(), lr=lr)
-        self.opt_pi = torch.optim.Adam(pi.parameters(), lr=lr, betas=(0.9, 0.95))
-        self.opt_critic = torch.optim.Adam(critic.parameters(), lr=lr)
+        if self.graphs:
+            self.lr_t = torch.tensor(float(lr), device=self.device)
+            self.opt_wm = torch.optim.Adam(wm.parameters(), lr=self.lr_t, fused=True, capturable=True)
+            self.opt_pi = torch.optim.Adam(pi.parameters(), lr=self.lr_t, betas=(0.9, 0.95), fused=True, capturable=True)
+            self.opt_critic = torch.optim.Adam(critic.parameters(), lr=self.lr_t, fused=True, capturable=True)
+        else:
+            self.opt_wm = torch.optim.Adam(wm.parameters(), lr=lr)
+            self.opt_pi = torch.optim.Adam(pi.parameters(), lr=lr, betas=(0.9, 0.95))
+            self.opt_critic = torch.optim.Adam(critic.parameters(), lr=lr)
+        self._stepper: GraphedStepper | None = None
+        self._obs_hist_fast: torch.Tensor | None = None
+        self._S_act: tuple[torch.Tensor, ...] | None = None
+        self._kc_act: dict[str, Any] | None = None
+        self._sim_r = torch.zeros((), device=self.device)
+        self._wm_update: CapturedUpdate | None = None
+        self._pi_update: CapturedUpdate | None = None
+        self._pi_step: CapturedUpdate | None = None
+        self._critic_update: CapturedUpdate | None = None
+        self._gn = torch.zeros((), device=self.device)
+        self._Xf: torch.Tensor | None = None
+        self._Yf: torch.Tensor | None = None
+        # What the next log line reports: the values of the latest iteration, kept on the device.
+        self._last: dict[str, torch.Tensor] = {k: torch.zeros((), device=self.device) for k in _LOG_KEYS}
+        self._sdf_gen = getattr(motion, "sdf_gen", 0)
 
         # World-model error floor (joints rad / rad/s, object m / rad / m/s / rad/s)
         self.err_floor = torch.tensor(
@@ -119,16 +147,26 @@ class DynaBPTTTrainer:
         self.iteration = 0
         self.sim_steps = 0
 
-        # Compile hot functions (CUDA graphs for fixed-shape WM & critic updates; default for imag & features)
+        # Compile hot functions. torch.compile's own graphs (reduce-overhead) cannot nest in the
+        # explicit ones, so that path compiles everything in default mode.
         do_compile = bool(cfg.algo.compile and self.device.type == "cuda")
-        self._wm_loss_fn = torch.compile(self._wm_loss, mode=cfg.algo.wm_compile_mode) if do_compile else self._wm_loss
-        self._imag_step_fn = torch.compile(self._imag_step, mode=cfg.algo.imag_compile_mode) if do_compile else self._imag_step
-        self._v_loss_fn = torch.compile(self._v_loss, mode=cfg.algo.wm_compile_mode) if do_compile else self._v_loss
-        self._critic_in_fn = torch.compile(self._critic_input, mode="default") if do_compile else self._critic_input
-        self._collect_fn = torch.compile(self._collect_features) if do_compile else self._collect_features
-        self._wm_norm_io_fn = torch.compile(self._wm_norm_io) if do_compile else self._wm_norm_io
+        if do_compile:
+            configure_inductor()
+        wm_mode = "default" if self.graphs else cfg.algo.wm_compile_mode
+        compiled = lambda fn, mode="default": torch.compile(fn, mode=mode) if do_compile else fn  # noqa: E731
+        self._imag_step_fn = compiled(self._imag_step, cfg.algo.imag_compile_mode)
+        self._wm_loss_fn = compiled(self._wm_loss, wm_mode)
+        self._v_loss_fn = compiled(self._v_loss, wm_mode)
+        self._critic_in_fn = compiled(self._critic_input)
+        self._collect_fn = compiled(self._collect_features)
+        self._wm_norm_io_fn = compiled(self._wm_norm_io)
         if do_compile and hasattr(self.env, "outcome_fn"):
             self.env.outcome_fn = torch.compile(self.env.outcome_fn)
+
+    def _bind_lr(self) -> None:
+        """Put the optimizers back into the form of this path (``load_state_dict`` restores the checkpoint's)."""
+        for opt in (self.opt_wm, self.opt_pi, self.opt_critic):
+            bind_optimizer(opt, self.lr_t if self.graphs else self.algo.lr, self.graphs)
 
     def _unflatten(self, flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
         nj = self.nj
@@ -191,8 +229,57 @@ class DynaBPTTTrainer:
         o_hist1 = torch.cat((o_hist[:, 1:], o1.unsqueeze(1)), 1)
         return S1, a_used, o_hist1, f1, r, d, ep + 1, kc1, sg1
 
+    # ---- Collection -------------------------------------------------------------------------------------
+
+    @torch.no_grad()
+    def _act_body(self) -> torch.Tensor:
+        """Collect step up to the control: ``collect_step`` as a fixed-shape pass, every buffer written
+        in place (the act graph of ``GraphedStepper``)."""
+        env = self.env
+        S = env.state()
+        o, g, sh, kc = self._collect_fn(S, env.a_prev, env.xi, env.f)
+        o_noisy = self.mdp.add_noise(o, self.cfg.obs.noise_collect)
+        if self._obs_hist_fast is None:
+            self._obs_hist_fast = torch.zeros(env.num_envs, self.hist, o_noisy.shape[-1], device=self.device)
+        fresh = (env.ep_step == 0).view(-1, 1, 1)
+        shifted = torch.cat((self._obs_hist_fast[:, 1:], o_noisy.unsqueeze(1)), 1)
+        # The buffer starts at the first step of a fresh environment set, where every row is fresh.
+        self._obs_hist_fast.copy_(torch.where(fresh, o_noisy.unsqueeze(1).expand_as(shifted), shifted))
+        self.pi.obs_norm.update(o_noisy)
+        self.pi.goal_norm.update(g)
+        self.pi.shape_norm.update(sh)
+        a_det = self.pi(self._obs_hist_fast, g, self.mdp.ref_action(env.f), sh)
+        fresh1 = (env.ep_step == 0).unsqueeze(-1)
+        eps = torch.randn_like(a_det) * self.joint_noise_scale
+        rho = self.noise_rho
+        self.noise_state.copy_(
+            torch.where(fresh1, eps, rho * self.noise_state + math.sqrt(max(0.0, 1.0 - rho * rho)) * eps)
+        )
+        env.prepare_action((a_det + self.env_noise_std * self.noise_state).clamp(-1.0, 1.0), S)
+        self._S_act, self._kc_act = S, kc
+        return env.control()
+
+    @torch.no_grad()
+    def _post_body(self, tr: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Collect step after the physics: the transition into the buffer and the world-model
+        normalizers (the post graph of ``GraphedStepper``, around ``env.assess``)."""
+        self.buf.add_at(tr, self.buf.ptr_dev)
+        S1 = self._unflatten(tr["s1"])
+        wm_in, wm_tgt = self._wm_norm_io_fn(self._S_act, tr["a"], tr["f"], tr["xi"], S1, self._kc_act)
+        self.wm.in_norm.update(wm_in)
+        self.wm.out_norm.update(wm_tgt)
+        self._sim_r.add_(tr["r"].mean())
+        return tr
+
     @torch.no_grad()
     def collect_step(self) -> dict[str, Any]:
+        if self.fast_step:
+            if self._stepper is None:
+                self._stepper = GraphedStepper(self.env, self._act_body, self._post_body, graphs=self.graphs)
+            tr = self._stepper.step()
+            self.buf.advance()
+            self.sim_steps += self.env.num_envs
+            return tr
         S = self.env.state()
         o, g, sh, kc = self._collect_fn(S, self.env.a_prev, self.env.xi, self.env.f)
         o_noisy = self.mdp.add_noise(o, self.cfg.obs.noise_collect)
@@ -228,20 +315,40 @@ class DynaBPTTTrainer:
         self.wm.out_norm.update(wm_tgt)
         return tr
 
-    def wm_update(self) -> float:
-        loss_acc = torch.zeros((), device=self.device)
+    # ---- World model ------------------------------------------------------------------------------------
+
+    def _wm_epoch(self, loss_acc: torch.Tensor, set_to_none: bool) -> None:
         mark_cg = self.algo.compile and self.algo.wm_compile_mode != "default" and self.device.type == "cuda"
         for _ in range(self.algo.wm_batches):
             w = self.buf.windows(self.algo.wm_batch_size, self.algo.wm_window)
-            self.opt_wm.zero_grad(set_to_none=True)
+            self.opt_wm.zero_grad(set_to_none=set_to_none)
             if mark_cg:
                 torch.compiler.cudagraph_mark_step_begin()
             loss = self._wm_loss_fn(w["s"], w["a"], w["f"], w["xi"], w["s1"], w["mask"])
             loss.backward()
             nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0)
             self.opt_wm.step()
-            loss_acc = loss_acc + loss.detach()
-        return float(loss_acc) / max(1, self.algo.wm_batches)
+            loss_acc.add_(loss.detach())
+
+    def wm_update(self) -> float | None:
+        """One world-model epoch. Returns the mean loss, or ``None`` when the epoch is replayed from a
+        CUDA graph: the mean is then kept on the device for the next log line (``_read_log``)."""
+        loss_acc = torch.zeros((), device=self.device)
+        if not self.graphs:
+            self._wm_epoch(loss_acc, set_to_none=True)
+            return float(loss_acc) / max(1, self.algo.wm_batches)
+        if self._wm_update is None:
+
+            def body() -> None:
+                acc = torch.zeros((), device=self.device)
+                self._wm_epoch(acc, set_to_none=False)
+                self._last["wm_loss"].copy_(acc / self.algo.wm_batches)
+
+            self._wm_update = CapturedUpdate(body, self.wm, self.opt_wm)
+        self._wm_update()
+        return None
+
+    # ---- Policy and critic ------------------------------------------------------------------------------
 
     def _sample_valid_starts(self, batch_size: int):
         """Rejection-sample buffer starts whose clip does not end within the imagination horizon."""
@@ -266,8 +373,26 @@ class DynaBPTTTrainer:
             {k: torch.cat([d[k] for d in hists], 0) for k in hists[0]},
         )
 
-    def policy_and_critic_update(self) -> dict[str, float]:
-        s, h = self._sample_valid_starts(self.algo.pi_batch_size)
+    def _valid_starts(self, batch_size: int):
+        """``_sample_valid_starts`` without a host read: twice as many candidates as needed, the valid
+        ones first. About a tenth of the buffered frames sit this close to a clip end, so a batch never
+        falls short; if it did, the last rows would be unfiltered starts, as in the baseline's top-up."""
+        s, h = self.buf.starts(2 * batch_size, self.hist)
+        last = self.motion.clip_end[self.motion.clip_id[s["f"]]] - 1
+        order = torch.argsort((s["f"] + self.HZ < last).to(torch.int8), dim=0, descending=True, stable=True)[:batch_size]
+        return {k: v[order] for k, v in s.items()}, {k: v[order] for k, v in h.items()}
+
+    def _policy_core(
+        self,
+        s: dict[str, torch.Tensor],
+        h: dict[str, torch.Tensor],
+        alive_fn: Callable[[torch.Tensor], torch.Tensor],
+        set_to_none: bool,
+        mark_step: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Imagination rollout, policy gradient and its clipping, and the critic targets: the part of the
+        policy update before its optimizer step is decided. Returns the gradient norm, the imagined
+        return, and the (input, target) rows of the critic fit."""
         S0 = self._unflatten(s["s"])
         xi, f, a_prev, ep = s["xi"], s["f"], s["a_prev"], s["ep_step"]
         pend = ep == 0
@@ -280,16 +405,13 @@ class DynaBPTTTrainer:
             kc = self.mdp.kin_cache(S0)
             sg = self.mdp.link_sdf(S0, f, kc)
 
-        if self.algo.imag_compile_mode != "default" and self.device.type == "cuda":
+        if mark_step:
             torch.compiler.cudagraph_mark_step_begin()
-
-        self.opt_pi.zero_grad(set_to_none=True)
+        self.opt_pi.zero_grad(set_to_none=set_to_none)
         S = S0
         a_prev2 = h["a_prev"][:, -2] if self.hist > 1 else a_prev
-        rs, ds = [], []
-        # Compute critic inputs per step (batch B=4096 instead of stacking 25*B=102,400 rows: saves >10 GiB VRAM)
-        with torch.no_grad():
-            X_steps = [self._critic_in_fn(S0, f, xi, kc, sg)]
+        rs, ds, states = [], [], []
+        states.append((tuple(x.detach() for x in S), f))
         for _ in range(self.HZ):
             a_in = a_prev
             S, a_prev, o_hist, f, r, d, ep, kc, sg = self._imag_step_fn(
@@ -299,58 +421,38 @@ class DynaBPTTTrainer:
             pend = torch.zeros_like(pend)
             rs.append(r)
             ds.append(d)
-            with torch.no_grad():
-                X_steps.append(
-                    self._critic_in_fn(
-                        tuple(x.detach() for x in S),
-                        f,
-                        xi,
-                        _detach_kc(kc),
-                        [x.detach() for x in sg],
-                    )
-                )
+            states.append((tuple(x.detach() for x in S), f))
 
         r_t = torch.stack(rs)
         d_t = torch.stack(ds)
-        alive = torch.cumprod(1.0 - d_t, 0)
+        alive = alive_fn(1.0 - d_t)
         c_t = torch.cat((torch.ones(1, r_t.shape[1], device=self.device), alive[:-1]), 0)
         disc = self.algo.gamma ** torch.arange(self.HZ, device=self.device, dtype=torch.float32).unsqueeze(-1)
         v_end = self.critic_f(self._critic_in_fn(S, f, xi, kc, sg))
         J = (disc * c_t * r_t).sum(0) + (self.algo.gamma**self.HZ) * alive[-1] * v_end
         pi_loss = -J.mean()
         pi_loss.backward()
-
-        gn = float(nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0))
+        gn = nn.utils.clip_grad_norm_(self.pi.parameters(), 1.0)
         nn.utils.clip_grad_value_(self.pi.parameters(), 0.1)
-        skip = (not math.isfinite(gn)) or (
-            len(self.gn_hist) >= 50 and gn > self.algo.gn_spike * sorted(self.gn_hist)[len(self.gn_hist) // 2]
-        )
-        if not skip:
-            self.opt_pi.step()
-            if self.ema is not None:
-                self.ema.update()
-        if math.isfinite(gn):
-            self.gn_hist.append(gn)
-            del self.gn_hist[:-500]
 
-        # Critic update: imagined GAE + real TD(lambda) windows (per-step feature extraction to bound peak VRAM)
+        # Critic targets: imagined GAE + real TD(lambda) windows. The critic inputs are no-grad features,
+        # so every state of the rollout (and every row of the real windows) goes through the feature
+        # extraction in one batch instead of one call per step: the same work in far fewer launches.
         with torch.no_grad():
-            X = torch.stack(X_steps, dim=0)  # (HZ + 1, B, crit_dim)
-            del X_steps
+            X = self._critic_in_fn(
+                tuple(torch.cat([st[0][i] for st in states]) for i in range(6)),
+                torch.cat([st[1] for st in states]),
+                xi.expand(self.HZ + 1, *xi.shape).flatten(0, 1),
+            ).unflatten(0, (self.HZ + 1, -1))  # (HZ + 1, B, crit_dim)
+            del states
 
             use_real = self.algo.critic_real > 0 and self.buf.size >= self.algo.critic_real_len
             if use_real:
                 w = self.buf.recent_windows(self.algo.critic_real, self.algo.critic_real_len, self.algo.critic_real_recent)
-                kw = w["f"].shape[1]
+                kw, nr = w["f"].shape[1], w["f"].shape[0]
                 f1w = torch.minimum(w["f"] + 1, self.motion.clip_end[self.motion.clip_id[w["f"]]] - 1)
-                Xr = torch.stack(
-                    [self._critic_in_fn(self._unflatten(w["s"][:, j]), w["f"][:, j], w["xi"][:, j]) for j in range(kw)],
-                    dim=1,
-                )
-                Xr1 = torch.stack(
-                    [self._critic_in_fn(self._unflatten(w["s1"][:, j]), f1w[:, j], w["xi"][:, j]) for j in range(kw)],
-                    dim=1,
-                )
+                Xr = self._critic_in_fn(self._unflatten(w["s"].flatten(0, 1)), w["f"].flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
+                Xr1 = self._critic_in_fn(self._unflatten(w["s1"].flatten(0, 1)), f1w.flatten(0, 1), w["xi"].flatten(0, 1)).unflatten(0, (nr, kw))
                 self.critic.norm.update(torch.cat((X.flatten(0, 1), Xr.flatten(0, 1)), 0))
             else:
                 self.critic.norm.update(X)
@@ -380,17 +482,25 @@ class DynaBPTTTrainer:
                 real_t_t = torch.stack(real_t[::-1], 1)
                 Xf = torch.cat((Xf, Xr.flatten(0, 1)), 0)
                 Yf = torch.cat((Yf, real_t_t.flatten()), 0)
+        return gn, J.mean().detach(), Xf, Yf
 
+    def _critic_fit(
+        self,
+        Xf: torch.Tensor,
+        Yf: torch.Tensor,
+        randperm: Callable[..., torch.Tensor],
+        set_to_none: bool,
+    ) -> torch.Tensor:
         n = Xf.shape[0]
         mb = max(1, n // self.algo.critic_minibatches)
         v_loss_acc = torch.zeros((), device=self.device)
         v_steps = 0
         mark_cg = self.algo.compile and self.algo.wm_compile_mode != "default" and self.device.type == "cuda"
         for _ in range(self.algo.critic_epochs):
-            perm = torch.randperm(n, device=self.device)
+            perm = randperm(n, device=self.device)
             for i in range(self.algo.critic_minibatches):
                 idx = perm[i * mb : (i + 1) * mb]
-                self.opt_critic.zero_grad(set_to_none=True)
+                self.opt_critic.zero_grad(set_to_none=set_to_none)
                 if mark_cg:
                     torch.compiler.cudagraph_mark_step_begin()
                 vl = self._v_loss_fn(Xf[idx], Yf[idx])
@@ -399,13 +509,81 @@ class DynaBPTTTrainer:
                 self.opt_critic.step()
                 v_loss_acc = v_loss_acc + vl.detach()
                 v_steps += 1
+        return v_loss_acc / max(1, v_steps)
 
+    def _skip_step(self, gn: float) -> bool:
+        """Whether the policy step is skipped: a non-finite gradient norm, or a spike far above the
+        median of the recent ones."""
+        return (not math.isfinite(gn)) or (
+            len(self.gn_hist) >= 50 and gn > self.algo.gn_spike * sorted(self.gn_hist)[len(self.gn_hist) // 2]
+        )
+
+    def _pi_body(self) -> None:
+        """The policy update up to its optimizer step (gradient, clipping, critic targets)."""
+        s, h = self._valid_starts(self.algo.pi_batch_size)
+        gn, imag_ret, self._Xf, self._Yf = self._policy_core(s, h, cumprod_without_host_sync, set_to_none=False)
+        self._gn.copy_(gn)
+        self._last["imag_ret"].copy_(imag_ret)
+
+    def _pi_step_body(self) -> None:
+        self.opt_pi.step()
+        if self.ema is not None:
+            self.ema.update()
+
+    def _critic_body(self) -> None:
+        self._last["v_loss"].copy_(self._critic_fit(self._Xf, self._Yf, _argsort_perm, set_to_none=False))
+
+    def _graphed_policy_and_critic_update(self) -> dict[str, float]:
+        self._pi_update()
+        gn = float(self._gn)  # the one host read of an iteration: the gradient norm decides the step
+        skip = self._skip_step(gn)
+        if not skip:
+            self._pi_step()
+        if math.isfinite(gn):
+            self.gn_hist.append(gn)
+            del self.gn_hist[:-500]
+        self._critic_update()
+        self._last["pi_gn"].fill_(gn)
+        self._last["pi_skip"].fill_(float(skip))
+        return {"imag_ret": 0.0, "pi_gn": gn, "pi_skip": float(skip), "v_loss": 0.0}
+
+    def policy_and_critic_update(self) -> dict[str, float]:
+        if self.graphs:
+            if self._pi_update is None:
+                ema_state = (self.ema.shadow,) if self.ema is not None else ()
+                self._pi_update = CapturedUpdate(self._pi_body, self.pi, self.opt_pi, self.critic)
+                self._pi_step = CapturedUpdate(self._pi_step_body, self.pi, self.opt_pi, *ema_state)
+                self._critic_update = CapturedUpdate(self._critic_body, self.critic, self.opt_critic)
+            return self._graphed_policy_and_critic_update()
+
+        s, h = self._sample_valid_starts(self.algo.pi_batch_size)
+        gn_t, J_mean, Xf, Yf = self._policy_core(
+            s, h, lambda d: torch.cumprod(d, 0), set_to_none=True,
+            mark_step=self.algo.imag_compile_mode != "default" and self.device.type == "cuda",
+        )
+        gn = float(gn_t)
+        skip = self._skip_step(gn)
+        if not skip:
+            self.opt_pi.step()
+            if self.ema is not None:
+                self.ema.update()
+        if math.isfinite(gn):
+            self.gn_hist.append(gn)
+            del self.gn_hist[:-500]
+
+        v_loss = self._critic_fit(Xf, Yf, torch.randperm, set_to_none=True)
         return {
-            "imag_ret": float(J.mean().detach()),
+            "imag_ret": float(J_mean),
             "pi_gn": gn,
             "pi_skip": float(skip),
-            "v_loss": float(v_loss_acc) / max(1, v_steps),
+            "v_loss": float(v_loss),
         }
+
+    def _read_log(self) -> dict[str, float]:
+        """The logged quantities of the latest iteration, which is what the eager path reports. The
+        graphed path keeps them on the device, so this is its only host read of the period."""
+        v = torch.stack([self._last[k] for k in _LOG_KEYS]).tolist()
+        return {"wm_loss": v[0], "imag_ret": v[1], "v_loss": v[2], "pi_gn": v[3], "pi_skip": v[4]}
 
     def init_weights(self, ckpt_path: str | Path) -> None:
         """Warm-start model weights & EMA from a checkpoint with fresh iteration=0 and optimizers."""
@@ -435,14 +613,27 @@ class DynaBPTTTrainer:
             self.opt_pi.load_state_dict(ck["opt_pi"])
         if "opt_critic" in ck:
             self.opt_critic.load_state_dict(ck["opt_critic"])
+        self._bind_lr()
         self.iteration = int(ck.get("iteration", 0))
         self.sim_steps = int(ck.get("sim_steps", 0))
         print(f"[resume] loaded {ckpt_path} at iteration {self.iteration} ({self.sim_steps/1e6:.2f}M steps)", flush=True)
         return self.iteration
 
+    def _sync_graphs(self) -> None:
+        """Record the graphs again when the resident SDF grids moved to a new buffer."""
+        if getattr(self.motion, "sdf_gen", 0) != self._sdf_gen:
+            self._sdf_gen = self.motion.sdf_gen
+            for update in (self._wm_update, self._pi_update, self._pi_step, self._critic_update):
+                if update is not None:
+                    update.reset()
+            if self._stepper is not None:
+                self._stepper.reset()
+
     def _resample_objects(self, it: int) -> None:
         assert self.sampler is not None
         self.buf.mark_truncated_last()
+        if self.fast_step:
+            self.env.raise_if_invalid()
         new_slots, new_clip_type = self.sampler.sample()
         if getattr(self.motion, "sdf_lazy", 0):
             bf = self.buf.d["f"] if self.buf.size == self.buf.T else self.buf.d["f"][: self.buf.size]
@@ -470,13 +661,15 @@ class DynaBPTTTrainer:
         start_it = self.iteration
         while self.buf.size < self.algo.warmup_steps:
             self.collect_step()
+        self._sim_r.zero_()
 
         log_csv = self.log_dir / "train_log.csv"
         fieldnames = ["iteration", "sim_steps", "wm_loss", "imag_ret", "v_loss", "pi_gn", "sim_r", "it_s"]
         write_hdr = not log_csv.exists()
         t0 = time.perf_counter()
         collect_acc = 0.0
-        sim_r_sum = torch.zeros((), device=self.device)
+        # In the fast step the reward mean is accumulated inside the post graph.
+        sim_r_sum = self._sim_r if self.fast_step else torch.zeros((), device=self.device)
         sim_r_cnt = 0
 
         with log_csv.open("a", newline="") as fh:
@@ -486,14 +679,18 @@ class DynaBPTTTrainer:
             for it in range(start_it + 1, total_iters + 1):
                 self.iteration = it
                 lr = self._lr_at(it)
-                for opt in (self.opt_wm, self.opt_pi, self.opt_critic):
-                    for pg in opt.param_groups:
-                        pg["lr"] = lr
+                if self.graphs:
+                    self.lr_t.fill_(lr)
+                else:
+                    for opt in (self.opt_wm, self.opt_pi, self.opt_critic):
+                        for pg in opt.param_groups:
+                            pg["lr"] = lr
 
                 collect_acc += 1.0 / max(self.algo.utd, 1e-6)
                 while collect_acc >= 1.0:
                     tr = self.collect_step()
-                    sim_r_sum = sim_r_sum + tr["r"].mean()
+                    if not self.fast_step:
+                        sim_r_sum = sim_r_sum + tr["r"].mean()
                     sim_r_cnt += 1
                     collect_acc -= 1.0
 
@@ -507,6 +704,7 @@ class DynaBPTTTrainer:
                     and it % self.cfg.data.resample_every == 0
                 ):
                     self._resample_objects(it)
+                    self._sync_graphs()
 
                 wm_loss = self.wm_update()
                 stats = {"imag_ret": 0.0, "v_loss": 0.0, "pi_gn": 0.0}
@@ -518,6 +716,12 @@ class DynaBPTTTrainer:
                 if it % self.algo.log_every == 0 or it == total_iters:
                     dt = max(time.perf_counter() - t0, 1e-6)
                     it_s = self.algo.log_every / dt
+                    if self.graphs:
+                        stats = self._read_log()
+                        wm_loss = stats["wm_loss"]
+                    sim_r = float(sim_r_sum) / max(1, sim_r_cnt)
+                    if self.fast_step:
+                        self.env.raise_if_invalid()
                     row = {
                         "iteration": it,
                         "sim_steps": self.sim_steps,
@@ -525,7 +729,7 @@ class DynaBPTTTrainer:
                         "imag_ret": round(stats["imag_ret"], 4),
                         "v_loss": round(stats["v_loss"], 5),
                         "pi_gn": round(stats["pi_gn"], 4),
-                        "sim_r": round(float(sim_r_sum) / max(1, sim_r_cnt), 5),
+                        "sim_r": round(sim_r, 5),
                         "it_s": round(it_s, 3),
                     }
                     writer.writerow(row)

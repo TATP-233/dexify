@@ -110,6 +110,30 @@ class TestHandSpecsAndKinematics(unittest.TestCase):
             self.assertEqual(len(spec.tip_sites("right")), 5)
             self.assertEqual(len(spec.tip_sites("left")), 5)
 
+    def test_kinematics_gradient(self) -> None:
+        """The hand kinematics differentiate to its forward values (central differences)."""
+        torch.manual_seed(3)
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td) / "data"
+            spec = load_hand_spec("xhand")
+            _write_synthetic_hand_xml(spec, "right", spec.xml_path("right", data_dir))
+            kin = HandKinematics(spec, side="right", device="cpu", data_dir=data_dir)
+            q = torch.rand(8, spec.num_joints) * (kin.q_hi - kin.q_lo) + kin.q_lo
+            qd = torch.randn(8, spec.num_joints) * 0.5
+            weights = [torch.randn(8, 18, 3), torch.randn(8, 18, 3, 3), torch.randn(8, 5, 3), torch.randn(8, 3)]
+
+            def loss(qq: torch.Tensor) -> torch.Tensor:
+                kc = kin.compute_cache(qq, qd)
+                return (kc.body_p * weights[0]).sum() + (kc.body_R * weights[1]).sum() + (kc.tip_p * weights[2]).sum() + (kc.wrist_v * weights[3]).sum()
+
+            qq = q.clone().requires_grad_(True)
+            (grad,) = torch.autograd.grad(loss(qq), qq)
+            direction = torch.randn_like(q)
+            analytic = (grad * direction).sum().item()
+            eps = 1e-3
+            numeric = (loss(q + eps * direction) - loss(q - eps * direction)).item() / (2 * eps)
+            self.assertLess(abs(analytic - numeric) / max(1.0, abs(numeric)), 2e-3, f"{analytic} vs {numeric}")
+
     def _check_against_mujoco(self, hand_name: str, side: str, data_dir: Path) -> None:
         spec = load_hand_spec(hand_name)
         xml = spec.xml_path(side, data_dir)
