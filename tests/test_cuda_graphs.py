@@ -3,6 +3,7 @@ sequence would leave, its capture consumes nothing, and a body that cannot be ca
 
 from __future__ import annotations
 
+import copy
 import unittest
 import warnings
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from contextlib import contextmanager
 import torch
 
 from dexify.core.buffer import ReplayBuffer
-from dexify.core.cuda_graphs import CapturedUpdate, capture, capture_stream, snapshot_tensors
+from dexify.core.cuda_graphs import CapturedUpdate, bind_optimizer, capture, capture_stream, snapshot_tensors
 from dexify.core.nn import RunningNorm
 
 
@@ -105,6 +106,87 @@ class TestCapturedUpdate(unittest.TestCase):
         # two warm-ups and the call that failed: the failed capture's warm-up runs left nothing behind,
         # so the six calls are exactly six updates
         self.assertEqual(float(next(iter(opt.state.values()))["step"]), 6.0)
+        # and the failed capture itself left nothing behind either: the default stream is current again
+        # and the generator draws (PyTorch up to 2.13 keeps the generator in its capture state otherwise)
+        self.assertEqual(torch.cuda.current_stream(), torch.cuda.default_stream())
+        torch.randn(1, device="cuda")
+        torch.cuda.synchronize()
+
+    def test_a_capture_that_fails_leaves_nothing_behind(self) -> None:
+        """The error of a body that cannot be captured is raised, and the stream, the generator and the
+        next capture on that stream all work afterwards."""
+        device = torch.device("cuda")
+        stream = capture_stream(device)
+
+        def body() -> None:
+            torch.zeros(4, device=device)
+            torch.cuda.synchronize()  # a host sync: not capturable
+
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                capture(body, device=device, stream=stream)
+            self.assertEqual(torch.cuda.current_stream(), torch.cuda.default_stream())
+        torch.randn(1, device="cuda")
+        out = torch.zeros(4, device=device)
+
+        def good() -> None:
+            out.add_(1.0)
+
+        graph, _ = capture(good, device=device, stream=stream)
+        graph.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(float(out.sum()), 4.0)
+
+    def test_optimizers_resume_in_the_other_path(self) -> None:
+        """A checkpoint of the eager Adam resumes in the graphed path and the other way round: the fused
+        capturable Adam reads ``step`` on the device and the eager Adam keeps it on the host, whatever
+        the checkpoint's param groups and ``step`` were."""
+        torch.manual_seed(0)
+        lin = torch.nn.Linear(32, 32).cuda()
+        x, y = torch.randn(256, 32, device="cuda"), torch.randn(256, 32, device="cuda")
+
+        def step(opt) -> None:
+            opt.zero_grad(set_to_none=False)
+            ((lin(x) - y) ** 2).mean().backward()
+            opt.step()
+
+        def form(opt) -> tuple[bool, bool, bool, set]:
+            """fused, capturable, learning rate on the device, devices of ``step``."""
+            return (
+                bool(opt.param_groups[0]["fused"]),
+                opt.param_groups[0]["capturable"],
+                torch.is_tensor(opt.param_groups[0]["lr"]) and opt.param_groups[0]["lr"].is_cuda,
+                {opt.state[p]["step"].device.type for p in lin.parameters()},
+            )
+
+        eager = torch.optim.Adam(lin.parameters(), lr=1e-3)  # as the eager trainer builds it
+        step(eager)
+        self.assertEqual(form(eager), (False, False, False, {"cpu"}))
+        checkpoint = copy.deepcopy(eager.state_dict())
+
+        graphed = torch.optim.Adam(lin.parameters(), lr=torch.tensor(1e-3, device="cuda"), fused=True, capturable=True)
+        graphed.load_state_dict(checkpoint)  # the checkpoint's groups come along
+        self.assertEqual(form(graphed), (False, False, False, {"cpu"}))
+        bind_optimizer(graphed, torch.tensor(1e-3, device="cuda"), True)
+        self.assertEqual(form(graphed), (True, True, True, {"cuda"}))
+        step(graphed)
+        checkpoint = copy.deepcopy(graphed.state_dict())
+
+        def captured() -> torch.Tensor:  # the form is one an update can be captured in
+            step(graphed)
+            return lin(x).detach().sum()
+
+        upd = CapturedUpdate(captured, lin, graphed)
+        for _ in range(3):
+            upd()
+        self.assertTrue(upd.replaying)
+
+        resumed = torch.optim.Adam(lin.parameters(), lr=1e-3)
+        resumed.load_state_dict(checkpoint)
+        self.assertEqual(form(resumed), (True, True, True, {"cuda"}))
+        bind_optimizer(resumed, 1e-3, False)
+        self.assertEqual(form(resumed), (False, False, False, {"cpu"}))
+        step(resumed)
 
     def test_recording_again_keeps_the_capture_stream(self) -> None:
         """The capture stream belongs to the update: after a reset it records again on the same stream,

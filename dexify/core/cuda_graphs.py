@@ -88,6 +88,44 @@ def capture_stream(device: torch.device) -> torch.cuda.Stream:
     return torch.cuda.Stream(device=device)
 
 
+def _end_failed_capture(graph: torch.cuda.CUDAGraph, stream: torch.cuda.Stream, back: torch.cuda.Stream) -> None:
+    """Leave as little of a capture that failed as PyTorch allows.
+
+    ``torch.cuda.graph`` ends with ``capture_end``, which throws when the capture was invalidated: before
+    it leaves the stream context, so the thread would keep running on the capture stream, and, in PyTorch
+    up to 2.13, before it clears the generator's capture state, so the next random draw would fail with
+    "Offset increment outside graph capture encountered unexpectedly". Nothing but a capture that ends
+    clears that state, hence the small one below. What stays is the memory the failed capture allocated:
+    PyTorch before 2.14 never releases the pool of a capture that did not end.
+    """
+    torch.cuda.set_stream(back)
+    with torch.cuda.stream(stream):
+        if torch.cuda.is_current_stream_capturing():  # the capture is still open: it would swallow all later work
+            try:
+                graph.capture_end()
+            except Exception:  # noqa: BLE001  ending an invalidated capture throws, after it has ended
+                pass
+    scratch = torch.empty(1, device=back.device)
+    with torch.cuda.graph(torch.cuda.CUDAGraph(), stream=stream, capture_error_mode="thread_local"):
+        scratch.zero_()
+
+
+@contextmanager
+def _capturing(
+    graph: torch.cuda.CUDAGraph, stream: torch.cuda.Stream, back: torch.cuda.Stream, mode: str
+) -> Iterator[None]:
+    """``torch.cuda.graph`` on ``stream``, for a capture that may fail: see ``_end_failed_capture``."""
+    try:
+        with torch.cuda.graph(graph, stream=stream, capture_error_mode=mode):
+            yield
+    except BaseException:
+        try:
+            _end_failed_capture(graph, stream, back)
+        except Exception:  # noqa: BLE001  the failed capture is the error to report; the cleanup is best effort
+            pass
+        raise
+
+
 def capture(
     body: Callable[[], Any],
     *,
@@ -111,7 +149,7 @@ def capture(
         stream.wait_stream(current)
         graph = torch.cuda.CUDAGraph()
         handle = None
-        with torch.cuda.graph(graph, stream=stream, capture_error_mode=mode):
+        with _capturing(graph, stream, current, mode):
             if scope is None:
                 body()
             else:
@@ -119,6 +157,28 @@ def capture(
                     body()
         current.wait_stream(stream)
     return graph, handle
+
+
+def bind_optimizer(opt: torch.optim.Optimizer, lr: torch.Tensor | float, graphs: bool) -> None:
+    """Put ``opt`` back into the form of its training path, after ``load_state_dict`` restored the
+    checkpoint's param groups.
+
+    The graphed path runs fused capturable Adam from a device-resident learning rate and keeps every
+    ``step`` on the device, where the captured step reads it; the eager path runs the default Adam from a
+    float and keeps ``step`` on the host. A checkpoint of the one resumed in the other would otherwise
+    keep the other's form: only the ``map_location`` of the load happened to put ``step`` where the
+    graphed path needs it.
+    """
+    for group in opt.param_groups:
+        if graphs:
+            group["lr"], group["fused"], group["capturable"] = lr, True, True
+        else:
+            group["lr"], group["fused"], group["capturable"] = float(lr), None, False
+        for p in group["params"]:
+            where = p.device if graphs else torch.device("cpu")
+            step = opt.state[p].get("step") if p in opt.state else None
+            if torch.is_tensor(step) and step.device != where:
+                opt.state[p]["step"] = step.to(where)
 
 
 class CapturedUpdate:
@@ -215,7 +275,7 @@ class CapturedUpdate:
                     self.outputs = None
                 current.wait_stream(side)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):
+                with _capturing(graph, side, current, "thread_local"):
                     self.outputs = self.body()
         finally:
             # The warm-ups consumed random numbers and moved the state for steps that the replay below
@@ -266,4 +326,4 @@ def cumprod_without_host_sync(values: torch.Tensor) -> torch.Tensor:
     return _CumprodNoHostSync.apply(values, torch.cumprod(values, 0))
 
 
-__all__ = ["CapturedUpdate", "capture", "capture_stream", "cumprod_without_host_sync", "snapshot_tensors", "state_tensors", "suspended_gc"]
+__all__ = ["CapturedUpdate", "bind_optimizer", "capture", "capture_stream", "cumprod_without_host_sync", "snapshot_tensors", "state_tensors", "suspended_gc"]

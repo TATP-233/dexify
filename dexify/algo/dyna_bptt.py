@@ -14,7 +14,7 @@ import torch.nn as nn
 
 from ..config import TrainConfig
 from ..core.buffer import ReplayBuffer
-from ..core.cuda_graphs import CapturedUpdate, cumprod_without_host_sync
+from ..core.cuda_graphs import CapturedUpdate, bind_optimizer, cumprod_without_host_sync
 from ..core.compile import configure_inductor
 from ..core.nn import frozen_view
 from ..core.rotations import quat_to_mat
@@ -164,11 +164,9 @@ class DynaBPTTTrainer:
             self.env.outcome_fn = torch.compile(self.env.outcome_fn)
 
     def _bind_lr(self) -> None:
-        """Point the optimizers at the device learning rate again (``load_state_dict`` overwrites the groups)."""
-        if self.graphs:
-            for opt in (self.opt_wm, self.opt_pi, self.opt_critic):
-                for pg in opt.param_groups:
-                    pg["lr"], pg["fused"], pg["capturable"] = self.lr_t, True, True
+        """Put the optimizers back into the form of this path (``load_state_dict`` restores the checkpoint's)."""
+        for opt in (self.opt_wm, self.opt_pi, self.opt_critic):
+            bind_optimizer(opt, self.lr_t if self.graphs else self.algo.lr, self.graphs)
 
     def _unflatten(self, flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
         nj = self.nj
